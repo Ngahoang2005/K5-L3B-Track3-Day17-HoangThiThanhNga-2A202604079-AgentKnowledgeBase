@@ -3,11 +3,11 @@
 
 **Họ tên:** Hoàng Thị Thanh Nga | **MSSV:** 2A202604079 | **Provider / model:** `LLM_PROVIDER=openai`, `MODEL_STRONG=gpt-4o`, `MODEL_FAST=gpt-4o-mini`
 
-## 0. Đọc repo (mục 0.1)
+## 0. Đọc hiểu repository
 
-1. Vì sao benchmark công bằng giữa các hệ thống? Token của các thread song song được cộng vào đâu?
-2. Metadata của một trang trong `data/raw/`; `prev/next`, `links`, `symbols` dùng ở phần nào?
-3. Các loại câu hỏi trong `questions.json`; loại nào bạn đoán flat RAG sẽ thua (ghi lại để đối chiếu ở mục 7)?
+1. Cả sáu hệ thống dùng chung 25 câu hỏi và cùng model mạnh; các hệ thống có truy hồi dùng chung bộ sinh câu trả lời/prompt, còn `closed_book` là baseline không truy hồi. `run_one()` đặt lại bộ đếm usage quanh mỗi câu trả lời. `llm.imap()` giữ bộ đếm riêng cho từng thread và gộp usage của các worker dưới một lock. Tổng token/chi phí báo cáo cho từng hệ thống không gồm các lượt gọi judge.
+2. Mỗi trang đã crawl lưu `url`, `title`, `section`, `prev`, `next`, `links`, `symbols` và `markdown`. Các trường điều hướng hỗ trợ duyệt qua các trang; `links` phục vụ việc đi theo liên kết và tạo cạnh của đồ thị; `symbols` tạo các mention trong đồ thị và giúp nhận diện thực thể API.
+3. 25 câu hỏi gồm 13 single-hop, 4 multi-hop, 3 cross-component, 2 aggregation, 1 conflict và 2 unanswerable. Trước khi chạy benchmark, tôi dự đoán flat retrieval sẽ gặp khó nhất ở các câu multi-hop, cross-component và conflict, vì bằng chứng có thể nằm rải trên nhiều trang hoặc mâu thuẫn nhau.
 
 ## 1. Khám phá corpus
 
@@ -29,48 +29,56 @@ Tổng corpus: 110 trang. Trang dài nhất toàn corpus: `graph-nexus-timeline-
 
 Với ngưỡng Jaccard >= 0.5 và chỉ so các trang khác section, có 15 cặp gần trùng. Cặp cao nhất: `graph-nexus-timeline-js-handling-time` ↔ `graph-nexus-timeline-react-handling-time` (0.979). Top symbols theo số trang: `Chart.load` (12), `Chart.layout` (10), `Chart.foreground` (8), `Graph.neighbours`, `Chart.merge`, `Chart.expand`, `Chart.options`, `Chart.setProperties` (mỗi symbol 6).
 
-**Nhận xét của em (2-4 câu):** [Tự viết nhận xét dựa trên kết quả: chọn một ví dụ lặp giữa timeline-js và timeline-react, rồi giải thích nó có thể làm chunk retrieval khó như thế nào. Nếu thấy thông tin rải nhiều trang hoặc mâu thuẫn, nêu ví dụ cụ thể.]
+**Nhận xét về corpus:** Corpus có 110 trang, dài từ 105 đến 41,246 ký tự, và 15 cặp gần trùng khác section; cặp Timeline JS/React gần nhất có Jaccard 0.979. Các chunk giống nhau có thể cạnh tranh khi truy hồi, trong khi câu hỏi nhiều trang và mâu thuẫn về xuất PDF cần bằng chứng từ nhiều nguồn. Một chunk có thể chỉ mang về một phiên bản hoặc một phía của mâu thuẫn mà không kéo theo phía còn lại.
 
 ## 2. Chunking, BM25, flat RAG
 
-| Câu hỏi | Gold page | `fixed` top-6 có gold? | `heading` top-6 có gold? |
-|---|---|---|---|
-| … | … | … | … |
+So sánh các trang truy hồi trong top-6 trên sáu câu hỏi (năm câu single-hop làm ví dụ và q11):
 
-Vì sao breadcrumb và tokenizer tách `camelCase` giúp BM25?
+| Câu hỏi | Trang gold | Gold trong top-6 (`fixed`) | Gold trong top-6 (`heading`) |
+|---|---|---:|---:|
+| q01 hỗ trợ WebGL | `integrations-webgl` | 1/1 | 1/1 |
+| q02 ép dùng Canvas | `integrations-webgl` | 1/1 | 1/1 |
+| q03 layout mặc định | `basics-layout-basics` | 1/1 | 1/1 |
+| q04 cách sắp xếp combo | `basics-combos`, `basics-layout-basics` | 2/2 | 2/2 |
+| q05 self links | `features-self-links` | 1/1 | 1/1 |
+| q11 mâu thuẫn PDF | `features-pdf-export`, `about-security`, `integrations-third-party-libraries` | 2/3 | 3/3 |
+| **Tổng** | 9 lượt trang gold | **8/9** | **9/9** |
 
-## 3. Agentic loop
+Trên toàn bộ câu hỏi trả lời được, `fixed` truy hồi 30/34 lượt trang gold (88.2%); `heading` truy hồi 31/34 (91.2%). Mẫu sáu câu hỏi là nhỏ. Breadcrumb của heading thêm tên trang và tên mục vào mỗi chunk, giúp BM25 khớp câu hỏi với đúng mục; ở q11, `heading` đưa được trang PDF Export vào top-6 còn `fixed` thì không. Tokenizer tách tên API có dấu chấm và camelCase (ví dụ `GraphNexus.webGLSupport` thành các từ thành phần), nên truy vấn ngôn ngữ tự nhiên có thể khớp với tài liệu API.
 
-| Question | Steps | Judge trace | Result |
+## 3. Vòng lặp agentic
+
+| Câu hỏi | Số bước | Trace của judge | Kết quả |
 |---|---:|---|---|
-| WebGL device support: "How can I check whether the user's device supports WebGL rendering in Nexus?" | 1 | `sufficient=True` -> `answer` | Answered with `GraphNexus.webGLSupport()`; cited `graph-nexus-integrations-webgl`. `context_tokens=266`. |
-| Outgoing links from `graph-nexus-features-self-links` | 2 | Step 1: `sufficient=False` -> `follow_links(graph-nexus-features-self-links)`. Step 2: `sufficient=True` -> `answer`. | Listed Graph Nexus API Index, Graph Engine, and Time Zones (next page). `context_tokens=665`. |
-| q24: "How much does a commercial Nexus license cost per developer seat?" | 3 | Step 1: search for license cost. Step 2: search again with a shorter query. Step 3: repeats the first query; judge remains `sufficient=False`. | Abstained: docs do not cover the price. The loop stopped when the repeated search added no new evidence. `context_tokens=1143`. |
+| Hỗ trợ WebGL trên thiết bị: "How can I check whether the user's device supports WebGL rendering in Nexus?" | 1 | `sufficient=True` -> `answer` | Trả lời bằng `GraphNexus.webGLSupport()`; trích dẫn `graph-nexus-integrations-webgl`. `context_tokens=266`. |
+| Các liên kết đi ra từ `graph-nexus-features-self-links` | 2 | Bước 1: `sufficient=False` -> `follow_links(graph-nexus-features-self-links)`. Bước 2: `sufficient=True` -> `answer`. | Liệt kê Graph Nexus API Index, Graph Engine và Time Zones (trang kế tiếp). `context_tokens=665`. |
+| q24: "How much does a commercial Nexus license cost per developer seat?" | 3 | Bước 1: tìm giá license. Bước 2: tìm lại với truy vấn ngắn hơn. Bước 3: lặp lại truy vấn đầu; judge vẫn `sufficient=False`. | Từ chối trả lời: tài liệu không nêu giá. Vòng lặp dừng khi lần tìm lặp lại không thêm bằng chứng mới. `context_tokens=1143`. |
 
-For these three runs, agentic made 6 judge calls (1 + 2 + 3) and 3 generation calls, for 9 `llm.chat` calls total. Flat would make 3 generation calls, so agentic used 6 additional calls in this sample. The CLI `context_tokens` values are estimates (266, 665, 1143), not total input/output token counts, so they cannot be used as the token-cost comparison.
+Với ba lần chạy này, agentic thực hiện 6 lượt gọi judge (1 + 2 + 3) và 3 lượt gọi sinh câu trả lời, tổng cộng 9 lượt `llm.chat`. Flat sẽ cần 3 lượt gọi sinh, nên agentic dùng thêm 6 lượt trong mẫu này. Giá trị `context_tokens` của CLI là ước lượng (266, 665, 1143), không phải tổng token input/output, nên không dùng để so sánh chi phí token được.
 
 ## 4. Compiled wiki
 
-| Metric | Full wiki build |
+| Chỉ số | Build wiki đầy đủ |
 |---|---:|
-| Source pages | 110 |
-| Wiki topics | 22 |
-| Near-duplicate pages | 16 |
-| Conflict lines | 21 |
-| LLM calls | 122 |
-| Input / output tokens | 189,513 / 32,862 |
-| Index time | 585.4 seconds |
-| Index cost | $0.2814 (`out/index_costs.json`) |
+| Trang nguồn | 110 |
+| Chủ đề wiki | 22 |
+| Trang gần trùng | 16 |
+| Dòng mâu thuẫn (conflict) | 21 |
+| Số lượt gọi LLM | 122 |
+| Token input / output | 189,513 / 32,862 |
+| Thời gian index | 585.4 giây |
+| Chi phí index | $0.2814 (`out/index_costs.json`) |
 
-- **Conflict checked:** the compiled wiki flags the default renderer under `rendering-performance`: automatic mode in `graph-nexus-about-performance` versus WebGL by default in `graph-nexus-integrations-webgl`.
-- **Source check:** the performance page recommends the `auto` mode; the WebGL page specifies that Nexus 3.5 and later use WebGL by default.
-- **Interpretation:** this may be a version-specific difference rather than a direct contradiction. The conflict line is useful as a prompt to check the source pages, but does not by itself prove the documentation contradicts itself.
+- **Mâu thuẫn đã kiểm tra:** wiki đã biên dịch đánh dấu renderer mặc định ở `rendering-performance`: chế độ tự động trong `graph-nexus-about-performance`, đối lập với WebGL mặc định trong `graph-nexus-integrations-webgl`.
+- **Đối chiếu nguồn:** trang performance khuyến nghị chế độ `auto`; trang WebGL ghi rằng Nexus 3.5 trở lên dùng WebGL mặc định.
+- **Diễn giải:** đây có thể là khác biệt theo phiên bản chứ không phải mâu thuẫn trực tiếp. Dòng conflict hữu ích để nhắc kiểm tra trang nguồn, nhưng tự nó không chứng minh tài liệu mâu thuẫn.
 
 ## 5. Knowledge graph
 
-**Graph totals:** 1,180 nodes and 4,835 edges. Node types:
+**Tổng quan đồ thị:** 1,180 node và 4,835 cạnh. Các loại node:
 
-| Node type | Count | Node type | Count |
+| Loại node | Số lượng | Loại node | Số lượng |
 |---|---:|---|---:|
 | Page | 110 | Section | 11 |
 | Symbol | 266 | Object | 11 |
@@ -79,50 +87,60 @@ For these three runs, agentic made 6 judge calls (1 + 2 + 3) and 3 generation ca
 | Method | 93 | Component | 81 |
 | Library | 44 | Mode | 19 |
 
-| Edge layer | Count | Relations and counts |
+| Lớp cạnh | Số lượng | Quan hệ và số lượng |
 |---|---:|---|
 | deterministic | 1,401 | MENTIONS 434; MEMBER_OF 415; LINKS_TO 347; IN_SECTION 110; NEXT 95 |
 | LLM | 1,057 | PART_OF 356; CONFIGURED_BY 353; REQUIRES 142; DEFAULT_IS 98; INCOMPATIBLE_WITH 46; ALTERNATIVE_TO 30; IGNORES 19; REPLACED_BY 13 |
 | derived | 2,377 | MENTIONED_IN 1,347; RELATED 1,030 |
 
-**Triple validation:** 1,113 candidate triples were parsed from the cached responses. The validator accepted 1,057 (94.97%), rejected 48 for invalid relation/ontology (4.31%), and rejected 8 for evidence that did not pass the page check (0.72%). These categories follow the validator's order; a candidate failing ontology is counted there before evidence is checked. All 110 extraction responses were already cached, so this analysis made no new model calls.
+**Kiểm định triple:** 1,113 triple ứng viên được parse từ các phản hồi trong cache. Bộ kiểm định chấp nhận 1,057 (94.97%), loại 48 do quan hệ/ontology không hợp lệ (4.31%) và loại 8 do bằng chứng không qua bước kiểm tra với trang nguồn (0.72%). Các nhóm này theo thứ tự của bộ kiểm định; ứng viên trượt ontology được đếm ở đó trước khi xét bằng chứng. Cả 110 phản hồi trích xuất đã có trong cache, nên phân tích này không gọi model thêm.
 
-**Three useful triples checked against their source evidence:**
+**Ba triple hữu ích đã đối chiếu với bằng chứng nguồn:**
 
-- `map mode -[REQUIRES]-> Leaflet` [graph-nexus-about-security]: the source says map mode requires importing Leaflet.
-- `PDF export -[REQUIRES]-> PDFKit` [graph-nexus-about-security]: the source says PDF chart export requires PDFKit and optionally SVG-to-PDFKit.
-- `chart.serialize -[IGNORES]-> aggregate links` [graph-nexus-features-aggregate-links]: the source says serialization ignores link aggregation.
+- `map mode -[REQUIRES]-> Leaflet` [graph-nexus-about-security]: nguồn ghi map mode cần import Leaflet.
+- `PDF export -[REQUIRES]-> PDFKit` [graph-nexus-about-security]: nguồn ghi xuất biểu đồ ra PDF cần PDFKit và tùy chọn thêm SVG-to-PDFKit.
+- `chart.serialize -[IGNORES]-> aggregate links` [graph-nexus-features-aggregate-links]: nguồn ghi quá trình serialize bỏ qua việc gộp link.
 
-**False positive that passed the filter:** `aggregateBy -[DEFAULT_IS]-> transport` [examples-aggregatedlinks]. The evidence says to set `aggregateBy` to `transport` in that example; it does not say `transport` is the default. The quote exists on the page, so the evidence check passes, but it does not support the `DEFAULT_IS` relation.
+**False positive lọt qua bộ lọc:** `aggregateBy -[DEFAULT_IS]-> transport` [examples-aggregatedlinks]. Bằng chứng nói đặt `aggregateBy` thành `transport` trong ví dụ đó, không nói `transport` là mặc định. Câu trích có trên trang nên qua được bước kiểm tra bằng chứng, nhưng không chứng minh quan hệ `DEFAULT_IS`.
 
 ## 6. GraphRAG
 
 **q11:** "Does PDF export in Nexus require any third-party library?"
 
-| Method | Retrieved pages / subgraph | Gold pages found |
+| Phương pháp | Trang truy hồi / đồ thị con | Trang gold tìm được |
 |---|---|---:|
 | Flat top-6 | `graph-nexus-integrations-third-party-libraries`, `graph-nexus-about-security`, `graph-nexus-basics-architecture`, `graph-nexus`, `graph-nexus-features-chart-export`, `graph-nexus-features-pdf-export` | 3/3 |
-| GraphRAG with hub cut-off | `graph-nexus-features-pdf-export`, `graph-nexus-features-fonts-and-font-icons`, `graph-nexus-installing-using-graph-nexus-with-plain-javascript`, `graph-nexus-installing-using-graph-nexus-with-rollup`, `graph-nexus-about-performance`, `graph-nexus-basics-loading-data`; 242 nodes / 567 edges | 1/3 |
+| GraphRAG có hub cut-off | `graph-nexus-features-pdf-export`, `graph-nexus-features-fonts-and-font-icons`, `graph-nexus-installing-using-graph-nexus-with-plain-javascript`, `graph-nexus-installing-using-graph-nexus-with-rollup`, `graph-nexus-about-performance`, `graph-nexus-basics-loading-data`; 242 node / 567 cạnh | 1/3 |
 
-The two methods share only `graph-nexus-features-pdf-export`. GraphRAG's generated answer said PDF export requires PDFKit and cited the security page, but did not flag the documented disagreement. Flat top-6 retrieved all three gold pages, including both sides needed to identify the conflict.
+Hai phương pháp chỉ có chung `graph-nexus-features-pdf-export`. Câu trả lời của GraphRAG nói xuất PDF cần PDFKit và trích dẫn trang security, nhưng không chỉ ra mâu thuẫn trong tài liệu. Flat top-6 truy hồi đủ ba trang gold, gồm cả hai phía cần để nhận ra mâu thuẫn.
 
-**Hub cut-off experiment:** using the same seeds and two-hop expansion with `HUB_DEGREE` raised so no node was cut off produced 551 nodes / 1,795 edges (+309 nodes, +1,228 edges). The selected six context pages changed only by replacing `graph-nexus-about-performance` with `graph-nexus`. The expanded graph was much larger but still included only 1/3 gold pages, so removing the hub cut-off did not improve q11 evidence coverage in this run.
+**Thí nghiệm hub cut-off:** dùng cùng seed và mở rộng hai hop, nâng `HUB_DEGREE` để không node nào bị cắt, kết quả là 551 node / 1,795 cạnh (+309 node, +1,228 cạnh). Sáu trang ngữ cảnh được chọn chỉ thay đổi ở chỗ `graph-nexus-about-performance` được thay bằng `graph-nexus`. Đồ thị mở rộng lớn hơn nhiều nhưng vẫn chỉ có 1/3 trang gold, nên bỏ hub cut-off không cải thiện độ phủ bằng chứng của q11 trong lần chạy này.
 
 ## 7. Benchmark
 
-Dán bảng chính từ `out/benchmark.md`:
+Benchmark đầy đủ: 25 câu hỏi x 6 hệ thống; cả 150 dòng kết quả đều hoàn tất với 0 lỗi hệ thống.
 
-| system | accuracy | gold-page recall | latency (s) | LLM calls | tokens in / out | cost / q (USD) | errors |
-|---|---|---|---|---|---|---|---|
+| Hệ thống | Accuracy | Gold-page recall | Độ trễ (s) | Số lượt gọi LLM | Token in / out | Chi phí / câu (USD) | Lỗi |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| closed_book | 22% | 0% | 2.29 | 1.0 | 52 / 77 | 0.0009 | 0 |
+| flat | 96% | 93% | 2.04 | 1.0 | 1,000 / 58 | 0.0026 | 0 |
+| agentic | 96% | 92% | 4.61 | 2.6 | 2,464 / 110 | 0.0025 | 0 |
+| wiki | 72% | 92% | 1.46 | 1.0 | 1,070 / 30 | 0.0024 | 0 |
+| graph | 76% | 72% | 1.96 | 1.0 | 2,289 / 53 | 0.0051 | 0 |
+| hybrid | 96% | 98% | 1.96 | 1.0 | 2,469 / 59 | 0.0055 | 0 |
 
-1. Hệ thống thắng ở từng loại câu, và vì sao (1–2 câu cụ thể làm dẫn chứng): …
-2. Recall có giải thích được accuracy không? Trường hợp recall cao mà vẫn sai: …
-3. Điểm hoà vốn của wiki / graph (cách tính và kết quả): …
-4. Kiểm tra tay 5 câu: đồng ý với judge …/5. Thiên lệch có thể có khi judge cùng model với generator: …
+**Accuracy theo loại câu hỏi:** aggregation: agentic 100%; single-hop: flat, agentic, hybrid 100%; multi-hop: flat, wiki, hybrid 100%; cross-component: flat, agentic, hybrid 100%; conflict: wiki 100% (n=1); unanswerable: flat, agentic, wiki, graph, hybrid 100%. Nhiều loại có mẫu rất nhỏ, đặc biệt là conflict (một câu).
 
-Giới hạn của kết quả (cỡ mẫu, số lần chạy, giá token có thật hay placeholder): …
+**Recall không đảm bảo câu trả lời đúng.** Wiki truy hồi đủ trang gold cho q13 (recall 1.0) nhưng được 0 điểm: câu trả lời bỏ sót chi tiết migration bắt buộc. Wiki cũng có recall đầy đủ và điểm 0 ở q14, q15 và q20, nơi nó từ chối trả lời sai. Truy hồi có thể tìm đúng nguồn mà bước sinh vẫn bỏ sót hoặc nói sai thông tin.
+
+**Điểm hòa vốn index, theo chi phí truy vấn đã cấu hình:** wiki tốn $0.2814 để index và tiết kiệm khoảng $0.000138 mỗi truy vấn so với flat ($0.002439 so với $0.002577), tức cần khoảng 2,039 câu hỏi để bù chi phí index nếu chỉ tính chi phí token sinh. Wiki đạt 72% so với 96% của flat, nên điểm hòa vốn chỉ dựa trên chi phí này bỏ qua chất lượng. Index graph tốn $0.9074; chi phí truy vấn của graph ($0.005104) vốn đã cao hơn flat, nên không có điểm hòa vốn chi phí so với flat ở mức giá này. Hybrid cũng đắt hơn mỗi truy vấn ($0.005526).
+
+**Kiểm tra judge thủ công:** so sánh điểm judge với đáp án kỳ vọng cho năm câu trả lời của flat: q01 (1), q07 (0.5), q11 (0.5), q24 (1), q25 (1). Đánh giá thủ công của tôi khớp 5/5: q07 thiếu betweenness, q11 chọn một phía mà không nêu mâu thuẫn, q24/q25 từ chối trả lời đúng. Judge dùng cùng model với bước sinh nên có thể thiên vị câu trả lời trôi chảy hoặc nghe hợp lý; kiểm tra năm câu là quá nhỏ để loại trừ thiên lệch.
+
+**Paired bootstrap, 1,000 lần lấy mẫu lại trên điểm của 25 câu hỏi (khoảng phân vị 95%):** so với flat, agentic chênh 0 điểm phần trăm (CI -6 đến +6), hybrid 0 (CI 0 đến 0), wiki -24 (CI -40 đến -8) và graph -20 (CI -34 đến -8). Với cỡ mẫu này, không có bằng chứng về khác biệt accuracy giữa flat, agentic và hybrid; khoảng tin cậy của wiki và graph nằm dưới 0 trong lần chạy này.
+
+**Hạn chế và chi phí:** 25 câu hỏi, một lần chạy benchmark và chỉ một câu conflict làm hạn chế khả năng khái quát. Chi phí dùng `PRICE_*` từ `.env` và benchmark không gồm chi phí gọi judge. Tổng chi phí index cộng sinh câu trả lời của benchmark được ghi nhận khoảng $1.6642; đây không phải toàn bộ hóa đơn của provider vì không tính các lượt gọi judge và các lần chạy tương tác trước đó.
 
 ## 8. Khuyến nghị
 
-
-(3–5 câu, dựa trên số liệu ở mục 7.)
+Với corpus SDK này, tôi sẽ dùng flat RAG làm mặc định: nó ngang agentic và hybrid ở mức accuracy 96%, gold-page recall 93%, và tốn khoảng $0.0026 mỗi truy vấn mà không cần build index riêng. Hybrid đáng cân nhắc khi cần độ phủ bằng chứng rộng hơn: đạt recall 98% và accuracy 96%, nhưng tốn khoảng gấp đôi mỗi truy vấn cộng thêm index graph. Tôi sẽ không chọn riêng compiled wiki hay graph từ kết quả này: cả hai có accuracy thấp hơn flat, và graph còn có recall thấp hơn cùng chi phí truy vấn cao hơn. Tôi sẽ tiếp tục kiểm tra các câu conflict như q11 vì mọi hệ thống trừ wiki chỉ được 0.5 ở đó.
