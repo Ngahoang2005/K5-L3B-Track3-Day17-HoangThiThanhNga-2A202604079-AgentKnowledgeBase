@@ -73,28 +73,129 @@ def evidence_ok(evidence: str, page_text: str, min_overlap: float = 0.7) -> bool
     return bool(words) and sum(w in page_words for w in words) / len(words) >= min_overlap
 
 
-# ------------------------------------------------------------------ (a) layer
 def deterministic_layer(g: nx.MultiDiGraph, pages: list[dict]) -> None:
-    """Add Page, Section, Symbol and Object nodes and the five deterministic edge types.
+    """Add Page, Section, Symbol, Object nodes + 5 deterministic edge types."""
+    slugs = {p["slug"] for p in pages}
 
-    Node ids: "page:<slug>", "section:<name>", "sym:<Chart.load>", "obj:<Chart>".
-    Node attributes: type (Page/Section/Symbol/Object), label; pages also get title and section.
-    Edge attributes: relation, layer="deterministic", source=<page slug or "api">.
-    Only add NEXT / LINKS_TO edges to pages that exist in `pages`.
-    """
-    # Part 5 — TODO: nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF
-    raise NotImplementedError("TODO(Part 5): nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF")
+    for page in pages:
+        slug = page["slug"]
+        page_id = f"page:{slug}"
+        title = page.get("title") or slug
+        section = (page.get("section") or "").strip()
 
+        # --- Page node ---
+        g.add_node(page_id, type="Page", label=title, title=title, section=section)
 
-# ------------------------------------------------------------------ (b) layer
+        # --- IN_SECTION ---
+        if section:
+            sec_id = f"section:{section}"
+            if sec_id not in g:
+                g.add_node(sec_id, type="Section", label=section)
+            g.add_edge(page_id, sec_id, relation="IN_SECTION",
+                       layer="deterministic", source=slug)
+
+        # --- NEXT (chỉ nếu target có trong pages) ---
+        nxt = (page.get("next") or "").strip()
+        if nxt and nxt in slugs and nxt != slug:
+            g.add_edge(page_id, f"page:{nxt}", relation="NEXT",
+                       layer="deterministic", source=slug)
+
+        # --- LINKS_TO (chỉ nếu target có trong pages) ---
+        for link in page.get("links") or []:
+            link = (link or "").strip()
+            if link in slugs and link != slug:
+                g.add_edge(page_id, f"page:{link}", relation="LINKS_TO",
+                           layer="deterministic", source=slug)
+
+        # --- MENTIONS + MEMBER_OF ---
+        for symbol in page.get("symbols") or []:
+            symbol = (symbol or "").strip()
+            if not symbol:
+                continue
+            key = canon(symbol)
+            if not key:
+                continue
+            # Keep the API symbol's original casing in graph IDs (e.g. Chart.load).
+            sym_id = f"sym:{symbol}"
+            if sym_id not in g:
+                g.add_node(sym_id, type="Symbol", label=symbol)
+            g.add_edge(page_id, sym_id, relation="MENTIONS",
+                       layer="deterministic", source=slug)
+
+            # MEMBER_OF: chart.layout -> obj:chart
+            if "." in symbol:
+                obj_name = symbol.split(".", 1)[0].strip()
+                if obj_name:
+                    obj_key = canon(obj_name)
+                    if obj_key:
+                        # Keep object IDs consistent with the original API casing too.
+                        obj_id = f"obj:{obj_name}"
+                        if obj_id not in g:
+                            g.add_node(obj_id, type="Object", label=obj_name)
+                        g.add_edge(sym_id, obj_id, relation="MEMBER_OF",
+                                   layer="deterministic", source="api")
+
 def extract_triples(page: dict) -> list[dict]:
-    """Call the strong model with EXTRACT_SYSTEM on one page and return only VALID triples:
-    relation in RELATIONS, non-empty head/tail, evidence_ok(...) True. Unknown types become
-    "Feature". Add "source": page slug to every triple."""
-    # Part 5 — TODO: prompt, parse a JSON array, validate against the ontology + evidence
-    raise NotImplementedError("TODO(Part 5): prompt, parse a JSON array, validate against the ontology + evidence")
+    """Extract valid triples from one page (strong tier + validation)."""
+    body = page["markdown"][:8000]
+    user = (
+        f"Page: {page['title']}\n"
+        f"Slug: {page['slug']}\n"
+        f"Section: {page.get('section', '')}\n\n"
+        f"{body}"
+    )
 
+    try:
+        raw = llm.chat(user, system=EXTRACT_SYSTEM, tier="strong")
+    except Exception:
+        return []
 
+    # --- parse ---
+    data = llm.parse_json(raw, default=[])
+    if isinstance(data, dict):                   # đôi khi model wrap {"triples": [...]}
+        data = data.get("triples") or data.get("items") or []
+    if not isinstance(data, list):
+        return []
+
+    # --- validate ---
+    page_text = page["markdown"]
+    valid: list[dict] = []
+    for item in data[:12]:                       # tối đa 12, prompt đã dặn
+        if not isinstance(item, dict):
+            continue
+
+        head = str(item.get("head", "")).strip()
+        tail = str(item.get("tail", "")).strip()
+        rel = str(item.get("relation", "")).strip().upper()
+        evidence = str(item.get("evidence", "")).strip()
+
+        # (1) không rỗng
+        if not head or not tail or not rel or not evidence:
+            continue
+        # (2) ontology đóng
+        if rel not in RELATIONS:
+            continue
+        # (3) evidence phải có thật trong trang
+        if not evidence_ok(evidence, page_text):
+            continue
+
+        # (4) type lạ → ép "Feature"
+        head_type = str(item.get("head_type", "")).strip()
+        tail_type = str(item.get("tail_type", "")).strip()
+        if head_type not in ENTITY_TYPES:
+            head_type = "Feature"
+        if tail_type not in ENTITY_TYPES:
+            tail_type = "Feature"
+
+        valid.append({
+            "head": head, "head_type": head_type,
+            "relation": rel,
+            "tail": tail, "tail_type": tail_type,
+            "evidence": evidence,
+            "source": page["slug"],
+        })
+
+    return valid
 def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
     cached: dict[str, list] = {}
     if TRIPLE_FILE.exists():
@@ -129,19 +230,47 @@ def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
     return triples
 
 
-# ------------------------------------------------------------------ (c) layer
 def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
-    """Add computed edges:
-      * Entity -MENTIONED_IN-> Page for every llm-layer edge (both endpoints -> page:<source>),
-        once per (entity, page) pair.
-      * Page -RELATED-> Page (both directions) when two pages share >= min_shared Symbol/Entity
-        neighbours; attribute weight = number shared.
-    Use layer="derived".
-    """
-    # Part 5 — TODO: MENTIONED_IN from llm edges, RELATED from shared neighbours
-    raise NotImplementedError("TODO(Part 5): MENTIONED_IN from llm edges, RELATED from shared neighbours")
+    """MENTIONED_IN from llm edges + RELATED from shared neighbours."""
 
+    # ---------- 1) MENTIONED_IN: mỗi endpoint của llm edge -> trang nguồn ----------
+    seen: set[tuple[str, str]] = set()           # (entity, page_id) đã thêm
+    for u, v, d in list(g.edges(data=True)):     # list() để add_edge an toàn
+        if d.get("layer") != "llm":
+            continue
+        source = d.get("source", "")
+        if not source:
+            continue
+        page_id = f"page:{source}"
+        if page_id not in g:
+            continue
+        for entity in (u, v):
+            key = (entity, page_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            g.add_edge(entity, page_id, relation="MENTIONED_IN",
+                       layer="derived", source=source)
 
+    # ---------- 2) concepts[page] = MENTIONS out-targets ∪ MENTIONED_IN in-sources ----------
+    concepts: dict[str, set[str]] = defaultdict(set)
+    for u, v, d in g.edges(data=True):
+        rel = d.get("relation")
+        if rel == "MENTIONS":                    # Page -> Symbol
+            concepts[u].add(v)
+        elif rel == "MENTIONED_IN":              # Entity -> Page
+            concepts[v].add(u)
+
+    # ---------- 3) RELATED giữa 2 trang chia sẻ >= min_shared khái niệm ----------
+    page_ids = sorted(concepts)
+    for i, a in enumerate(page_ids):
+        for b in page_ids[i + 1:]:
+            w = len(concepts[a] & concepts[b])
+            if w >= min_shared:
+                g.add_edge(a, b, relation="RELATED", layer="derived",
+                           weight=w, source="derived")
+                g.add_edge(b, a, relation="RELATED", layer="derived",
+                           weight=w, source="derived")
 # --------------------------------------------------------- stretch: similar layer
 def similar_layer(g: nx.MultiDiGraph, min_jaccard: float = 0.5, min_pages: int = 3) -> int:
     """Stretch goal (not graded by tests): Entity -SIMILAR_TO-> Entity, both directions.

@@ -82,25 +82,111 @@ def _context(evidence: dict[str, dict]) -> str:
 
 # --------------------------------------------------------------------------- agent
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
-    """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
-    keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
-
-
+    """Ask the fast model for a sufficiency verdict + next action."""
+    context = _context(evidence) or "(no evidence collected yet)"
+    
+    # Lịch sử hành động — để model không đề xuất lại câu search cũ
+    if history:
+        prev = "\n".join(f"- {h['action']}({h['arg']!r})" for h in history)
+    else:
+        prev = "(none)"
+    
+    # Slug đã có — nhắc model đừng open_page lại
+    seen = ", ".join(sorted({it["slug"] for it in evidence.values()})) or "(none)"
+    
+    user = (
+        f"Question: {question}\n\n"
+        f"Evidence collected so far:\n{context}\n\n"
+        f"Previous actions (do NOT repeat):\n{prev}\n\n"
+        f"Pages already in evidence: {seen}\n\n"
+        f"Is the evidence sufficient to answer EVERY part of the question? "
+        f"If not, give the single most useful next action."
+    )
+    
+    # Gọi model FAST (rẻ) — lỗi mạng/API cũng không làm sập loop
+    try:
+        raw = llm.chat(user, system=JUDGE_SYSTEM, tier="fast")
+    except Exception:
+        raw = ""
+    
+    data = llm.parse_json(raw, default={}) or {}
+    
+    # ----- Chuẩn hoá an toàn (Hint 1) -----
+    action = str(data.get("action", "answer") or "answer").strip().lower()
+    if action not in TOOLS and action != "answer":
+        action = "answer"                    # action lạ → coi như answer
+    
+    sufficient = bool(data.get("sufficient", False))
+    missing = str(data.get("missing", "") or "")
+    arg = str(data.get("arg", "") or "").strip().strip("[]\"'")
+    
+    # Đủ rồi → chốt answer, không cần arg
+    if sufficient:
+        action, arg = "answer", ""
+    if action == "answer":
+        arg = ""
+    
+    return {"sufficient": sufficient, "missing": missing, "action": action, "arg": arg}
 def answer(question: str, max_steps: int = 4) -> dict:
-    """Run the loop. Returns {answer, pages, steps, sufficient, trace, context_tokens}.
-
-    1. Start with tool_search(question).
-    2. Up to max_steps times: verdict = judge(...); append it to the trace; stop if it says answer;
-       otherwise run TOOLS[action](arg) and add new items to the evidence (dedupe by id).
-       If an action adds nothing new, stop (the agent is stuck).
-    3. generate(question, context). Record whether the last verdict was sufficient: that is the
-       signal for *selective generation* (you may abstain when it is False).
-    """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
-
+    """Run the search → judge → action loop."""
+    trace: list[dict] = []
+    evidence: dict[str, dict] = {}
+    
+    # Bước 0: search ban đầu (không tính vào max_steps)
+    for it in tool_search(question):
+        evidence[it["id"]] = it
+    
+    sufficient = False
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        verdict["added"] = False
+        trace.append(verdict)
+        sufficient = verdict["sufficient"]
+        
+        # (1) Judge nói đủ → dừng
+        if verdict["action"] == "answer":
+            break
+        
+        # Gọi tool — bọc try/except để tool lỗi không giết loop
+        try:
+            new_items = TOOLS[verdict["action"]](verdict["arg"])
+        except Exception:
+            break
+        
+        # (2) Hành động không thêm bằng chứng mới → kẹt → dừng
+        new = [it for it in new_items if it["id"] not in evidence]
+        if not new:
+            break
+        
+        for it in new:
+            evidence[it["id"]] = it
+        verdict["added"] = True
+    # (3) Hết max_steps → vẫn generate, sufficient=False
+    
+    context = _context(evidence)
+    
+    # Cho phép generator từ chối nếu vẫn thiếu bằng chứng
+    if not sufficient:
+        context += (
+            "\n\n(Note: the evidence above may not fully answer the question. "
+            "If it does not, reply exactly: 'The documentation does not cover this.')"
+        )
+    
+    try:
+        answer_text = generate(question, context)
+    except Exception as e:
+        answer_text = f"(generation failed: {e})"
+    
+    pages = sorted({it["slug"] for it in evidence.values()})
+    
+    return {
+        "answer": answer_text,
+        "pages": pages,
+        "steps": len(trace),          # số lần gọi judge
+        "sufficient": sufficient,     # verdict cuối cùng
+        "trace": trace,               # list verdict để debug
+        "context_tokens": max(1, len(context) // 4),  # ước lượng ~4 chars/token
+    }
 
 if __name__ == "__main__":
     q = " ".join(sys.argv[1:]) or "Can I use the 3D view together with map mode?"

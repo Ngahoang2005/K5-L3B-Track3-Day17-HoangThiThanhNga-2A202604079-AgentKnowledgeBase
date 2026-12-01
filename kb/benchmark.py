@@ -39,14 +39,13 @@ def load_questions() -> list[dict]:
     return json.loads((config.DATA / "questions.json").read_text())
 
 
-# --------------------------------------------------------------------------- metrics
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
-    """Fraction of gold pages that appear in `pages`. None when there are no gold pages
-    (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
-
-
+    """Fraction of gold pages that appear in `pages`. None when there are no gold pages."""
+    if not gold:
+        return None
+    pages_set = set(pages or [])
+    hits = sum(1 for g in gold if g in pages_set)
+    return hits / len(gold)
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
 Reply with one JSON object: {"score": 0 | 0.5 | 1, "reason": "<one sentence>"}.
 1   = all key facts of the reference are present and nothing contradicts it.
@@ -61,13 +60,41 @@ Ignore citation format and wording."""
 
 
 def judge(q: dict, answer: str) -> dict:
-    """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
-    Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
-    scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    """LLM-as-judge. Returns {"score": float, "reason": str}."""
+    ans_lower = (answer or "").lower()
 
+    # ---------- Shortcut: unanswerable + abstain ----------
+    if q["type"] == "unanswerable" and ABSTAIN in ans_lower:
+        return {"score": 1.0, "reason": "abstained on an unanswerable question"}
 
+    # ---------- Gọi LLM judge ----------
+    gold = q.get("gold_pages") or []
+    expected = q.get("expected") or []
+
+    user = (
+        f"Question: {q['question']}\n\n"
+        f"Reference answer (expected key facts): {json.dumps(expected, ensure_ascii=False)}\n\n"
+        f"Question type: {q['type']}\n\n"
+        f"Candidate answer:\n{answer}\n\n"
+        f"Grade the candidate."
+    )
+
+    try:
+        raw = llm.chat(user, system=JUDGE_SYSTEM, tier="strong")
+    except Exception:
+        raw = ""
+
+    data = llm.parse_json(raw, default={}) or {}
+    reason = str(data.get("reason", "") or "").strip()
+
+    # ---------- Kẹp điểm về {0, 0.5, 1} ----------
+    try:
+        score = float(data.get("score", 0))
+    except (TypeError, ValueError):
+        score = 0.0
+    score = min((0.0, 0.5, 1.0), key=lambda a: abs(a - score))
+
+    return {"score": score, "reason": reason}
 # --------------------------------------------------------------------------- run
 def run_one(system: str, fn, q: dict) -> dict:
     """Run one system on one question, measuring only the system (judge usage excluded)."""

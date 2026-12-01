@@ -45,10 +45,71 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    out: list[dict] = []
+    path: list[tuple[int, str]] = []          # [(level, text), ...] — stack of current headings
+    body_lines: list[str] = []
+    in_code = False
+    title = page["title"]
+    counter = 0
+
+    def flush() -> None:
+        nonlocal counter
+        body = "\n".join(body_lines).strip()
+        body_lines.clear()
+        if not body:
+            return
+        crumb = " > ".join([title] + [t for _, t in path])
+        if len(body) <= max_chars:
+            out.append(_chunk(page, counter, crumb, crumb + "\n\n" + body))
+            counter += 1
+        else:
+            for piece in _split_long(body, max_chars):
+                out.append(_chunk(page, counter, crumb, crumb + "\n\n" + piece))
+                counter += 1
+
+    for line in page["markdown"].split("\n"):
+        if _FENCE.match(line):
+            in_code = not in_code
+            body_lines.append(line)
+            continue
+        if not in_code:
+            m = _HEADING.match(line)
+            if m:
+                level = len(m.group(1))
+                text = m.group(2).strip()
+                if level == 1:                # H1 = page title, never in breadcrumb
+                    flush()
+                    continue
+                flush()
+                # drop headings at this level or deeper, then push the new one
+                path[:] = [(lv, t) for lv, t in path if lv < level]
+                path.append((level, text))
+                continue
+        body_lines.append(line)
+    flush()
+    return out
 
 
+def _split_long(body: str, max_chars: int) -> list[str]:
+    """Split a long section body on blank lines into pieces of ~max_chars each."""
+    paragraphs = re.split(r"\n\s*\n", body)
+    pieces: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for p in paragraphs:
+        p_len = len(p)
+        if cur and cur_len + p_len + 2 > max_chars:
+            pieces.append("\n\n".join(cur))
+            cur = [p]
+            cur_len = p_len
+        else:
+            if cur:
+                cur_len += 2
+            cur.append(p)
+            cur_len += p_len
+    if cur:
+        pieces.append("\n\n".join(cur))
+    return pieces
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
     return {"id": f"{page['slug']}#{i}", "slug": page["slug"], "title": page["title"],
             "section": page.get("section", ""), "breadcrumb": breadcrumb, "text": text}

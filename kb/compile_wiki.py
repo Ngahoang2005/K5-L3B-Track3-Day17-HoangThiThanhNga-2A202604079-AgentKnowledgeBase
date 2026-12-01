@@ -83,12 +83,42 @@ NOTES_FILE = config.OUT / "page_notes.json"
 
 # ------------------------------------------------------------------- 1. enrich
 def page_notes(page: dict) -> dict:
-    """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
-    ['getting-started']) and facts (list of str) for one page. Use the fast tier.
-    Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    """Summary, topics (filtered to TOPICS) and facts for one page. Fast tier."""
+    topic_lines = "\n".join(f"- {tid}: {desc}" for tid, desc in TOPICS.items())
+    body = page["markdown"][:6000]                 # cắt để khỏi nuốt context
+    user = (
+        f"Title: {page['title']}\n"
+        f"Slug: {page['slug']}\n"
+        f"Section: {page.get('section', '')}\n\n"
+        f"Allowed topic ids:\n{topic_lines}\n\n"
+        f"Page markdown:\n{body}"
+    )
 
+    try:
+        raw = llm.chat(user, system=NOTES_SYSTEM, tier="fast")
+    except Exception:
+        raw = ""
+
+    data = llm.parse_json(raw, default={}) or {}
+
+    # summary
+    summary = str(data.get("summary", "") or "").strip()
+
+    # topics: chỉ giữ cái có trong TOPICS
+    raw_topics = data.get("topics") or []
+    if isinstance(raw_topics, str):
+        raw_topics = [raw_topics]
+    topics = [str(t).strip() for t in raw_topics if str(t).strip() in TOPICS]
+    if not topics:
+        topics = ["examples"] if page.get("section") == "examples" else ["getting-started"]
+
+    # facts: list[str], tối đa 10
+    raw_facts = data.get("facts") or []
+    if isinstance(raw_facts, str):
+        raw_facts = [raw_facts]
+    facts = [str(f).strip() for f in raw_facts if str(f).strip()][:10]
+
+    return {"summary": summary, "topics": topics, "facts": facts}
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
     cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
@@ -108,29 +138,75 @@ def shingles(text: str, n: int = 5) -> set[str]:
 
 
 def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str, str]:
-    """Map each duplicate slug -> its canonical slug.
+    sh = {p["slug"]: shingles(p["markdown"]) for p in pages}
+    section_of = {p["slug"]: p.get("section", "") for p in pages}
+    slugs = sorted(section_of)                     # a < b → a là bản gốc
 
-    Two pages are near-duplicates when the Jaccard similarity of their 5-word shingles is
-    >= threshold. The canonical page of a pair is the one whose slug sorts first
-    (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
-    to keep it fast. Never map a canonical page to something else.
-    """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    # 1. Thu thập mọi cặp KHÁC section có Jaccard >= threshold
+    pairs = []
+    for i, a in enumerate(slugs):
+        for b in slugs[i + 1:]:
+            if section_of[a] == section_of[b]:
+                continue                           # cùng section → bỏ
+            A, B = sh[a], sh[b]
+            if not A or not B:
+                continue
+            inter = len(A & B)
+            if inter == 0:
+                continue
+            jac = inter / len(A | B)
+            if jac >= threshold:
+                pairs.append((jac, a, b))
 
+    # 2. Cặp giống nhất xử lý trước, để tránh chain kém chất lượng
+    pairs.sort(key=lambda t: -t[0])
 
-# ------------------------------------------------------------------ 3. compile
-def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts: list[tuple[str, str]],
+    # 3. Gán bản sao → bản gốc, không cho bản gốc biến thành bản sao
+    result: dict[str, str] = {}
+    canonicals: set[str] = set()
+    for _, a, b in pairs:
+        if b in result or b in canonicals:
+            continue                               # b đã là sao hoặc đã là gốc
+        if a in result:
+            continue                               # a đang là sao của trang khác → chain
+        result[b] = a
+        canonicals.add(a)
+
+    return result
+def compile_topic(topic: str, member_facts: list[tuple[str, str]],
+                  related_facts: list[tuple[str, str]],
                   duplicates: list[tuple[str, str]]) -> str:
-    """Return the markdown article for one topic (strong tier, COMPILE_SYSTEM).
+    overview = TOPICS.get(topic, "")
 
-    member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
-    topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
-    """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    # Định dạng fact theo nguồn [slug] — Hint 3
+    member_text = "\n".join(f"[{s}] {f}" for s, f in member_facts) or "(none)"
+    related_text = "\n".join(f"[{s}] {f}" for s, f in related_facts) or "(none)"
 
+    dup_note = ""
+    if duplicates:
+        dup_note = "\nKnown near-duplicate pages (treat each pair as one source):\n"
+        dup_note += "\n".join(f"- {d} ≈ {c}" for d, c in duplicates)
 
+    user = (
+        f"Topic: {topic}\n"
+        f"Scope: {overview}\n\n"
+        f"Facts from member pages (tagged with this topic):\n{member_text}\n\n"
+        f"Related facts from OTHER pages (may agree or conflict):\n{related_text}\n"
+        f"{dup_note}\n\n"
+        f"Write the article following the requested structure. "
+        f"Every bullet must end with its [source-slug]. "
+        f"If two sources disagree, write a CONFLICT line in the Conflicts section."
+    )
+
+    try:
+        text = llm.chat(user, system=COMPILE_SYSTEM, tier="strong")
+    except Exception as e:
+        return f"# {topic.capitalize()}\n\n(compilation failed: {e})\n"
+
+    text = (text or "").strip()
+    if not text:
+        return f"# {topic.capitalize()}\n\n(no article produced)\n"
+    return text + "\n"
 def build(limit: int | None = None) -> dict:
     pages = load_pages()[:limit] if limit else load_pages()
     llm.reset_usage()
