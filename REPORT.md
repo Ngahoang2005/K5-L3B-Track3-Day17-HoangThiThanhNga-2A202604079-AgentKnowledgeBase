@@ -74,6 +74,12 @@ Với ba lần chạy này, agentic thực hiện 6 lượt gọi judge (1 + 2 +
 - **Đối chiếu nguồn:** trang performance khuyến nghị chế độ `auto`; trang WebGL ghi rằng Nexus 3.5 trở lên dùng WebGL mặc định.
 - **Diễn giải:** đây có thể là khác biệt theo phiên bản chứ không phải mâu thuẫn trực tiếp. Dòng conflict hữu ích để nhắc kiểm tra trang nguồn, nhưng tự nó không chứng minh tài liệu mâu thuẫn.
 
+### Đối chiếu mâu thuẫn PDF
+
+Dòng trong `data/wiki/getting-started.md:25` ghi: **CONFLICT:** “Nexus supports PDF export with no dependency” [`[graph-nexus]`] vs “using PDF chart export requires importing PDFKit as a third-party plugin” [`[graph-nexus-about-security]`]. Đối chiếu trang gốc cho thấy đây là mâu thuẫn thực sự trong corpus hiện tại: `graph-nexus-features-pdf-export` nói PDF writer được tích hợp sẵn, không cần cài hoặc import thêm; `graph-nexus-about-security` và `graph-nexus-integrations-third-party-libraries` đều nói PDF export dùng PDFKit (có thể thêm SVG-to-PDFKit). Các câu này không nêu phiên bản, nên không có bằng chứng để giải thích là khác phiên bản như trường hợp renderer.
+
+Wiki trích nguồn chưa chính xác ở vế “no dependency”: `[graph-nexus]` không phải trang PDF Export chứa phát biểu đó; citation đúng phải là `[graph-nexus-features-pdf-export]`. Vế cần PDFKit được dẫn tới trang security phù hợp, dù trang third-party libraries cũng xác nhận. Wiki vẫn đạt 1.0 ở q11 vì câu trả lời nhận ra và nêu cả hai phía của mâu thuẫn; judge chấm nội dung chính, không bắt lỗi citation sai trang. Kết quả này cho thấy điểm judge 1.0 không bảo đảm mọi dẫn nguồn đều chính xác.
+
 ## 5. Knowledge graph
 
 **Tổng quan đồ thị:** 1,180 node và 4,835 cạnh. Các loại node:
@@ -131,16 +137,31 @@ Benchmark đầy đủ: 25 câu hỏi x 6 hệ thống; cả 150 dòng kết qu�
 
 **Accuracy theo loại câu hỏi:** aggregation: agentic 100%; single-hop: flat, agentic, hybrid 100%; multi-hop: flat, wiki, hybrid 100%; cross-component: flat, agentic, hybrid 100%; conflict: wiki 100% (n=1); unanswerable: flat, agentic, wiki, graph, hybrid 100%. Nhiều loại có mẫu rất nhỏ, đặc biệt là conflict (một câu).
 
+### Đọc kỹ bốn câu đại diện theo loại
+
+- **q07 — aggregation:** Flat và hybrid cùng có recall 1.0 nhưng chỉ được 0.5 vì câu trả lời bỏ sót betweenness; agentic đạt 1.0 sau hai bước. Vậy vấn đề không phải thiếu trang nguồn: bằng chứng đã được truy hồi, nhưng một lượt sinh trực tiếp không gom đủ các thành phần aggregation mà câu hỏi yêu cầu. Vòng lặp agentic có thêm cơ hội nhận ra phần còn thiếu và tìm/đưa nó vào câu trả lời.
+- **q11 — conflict:** Flat và hybrid có recall 1.0 nhưng chỉ được 0.5 vì câu trả lời chọn một phía thay vì nói rõ hai phát biểu trái nhau. Đây chủ yếu là lỗi tổng hợp/diễn giải bằng chứng ở bước sinh, không phải lỗi truy hồi. Wiki nêu cả hai phía nên được 1.0, mặc dù citation cho phát biểu “không cần dependency” sai trang như đã ghi ở mục 4.
+- **q14 — cross-component:** Flat, agentic và hybrid đạt 1.0. Wiki có recall 1.0, còn graph 0.5; cả wiki lẫn graph đều từ chối trả lời và nhận 0. Với wiki, thông tin bị mất khi biên dịch: `data/wiki/timeline-migration.md` không giữ lại khẳng định cụ thể ở trang React migration rằng mọi thay đổi đều áp dụng như nhau cho React component. Với graph, một trang gold còn thiếu ngay ở truy hồi. Đây là hai lỗi khác nhau: mất chi tiết lúc biên dịch và thiếu nguồn lúc truy hồi.
+- **q18 — multi-hop:** Gold cần cả ba ý: thay đổi sẽ có trong major version tương lai, báo trước ít nhất sáu tháng, và major version xuất hiện khoảng mỗi năm một lần. Trang upgrading nêu nhịp major khoảng mỗi năm một lần; trang deprecation nêu thông báo trước sáu tháng. Agentic dừng sau một bước, recall 0.5, và không lấy/không đưa được ý về chu kỳ hằng năm vào câu trả lời. Đây là ví dụ vòng lặp dừng sớm khi judge đã đánh giá context đủ.
+
+### Đối chiếu dự đoán ban đầu và độ tin cậy của judge
+
+Dự đoán ở mục 0 rằng flat sẽ yếu ở conflict được xác nhận bởi q11 (0.5), nhưng dự đoán flat yếu ở cross-component không đúng với benchmark: flat đạt 1.0 ở q14. Kết luận flat đạt 100% multi-hop cũng không vững: ở q18, flat chỉ nêu hai trong ba ý bắt buộc nhưng judge vẫn cho 1.0. Nếu chấm tay q18 là 0.5, flat và hybrid giảm từ 100% xuống 87.5% trên bốn câu multi-hop; agentic và graph cũng ở 87.5%, còn wiki từ 100% xuống 75%. Vì vậy chưa thể kết luận flat thắng multi-hop.
+
+q18 phơi bày lỗi judge rõ: flat và hybrid thiếu ý “major khoảng mỗi năm một lần” nhưng được 1.0; wiki trả lời “The documentation does not cover this” dù thông tin có trong corpus, cũng được 1.0; agentic và graph bị 0.5 vì thiếu đúng ý đó. Khi đối chiếu tay cả năm hệ thống trên q18, chỉ agentic và graph khớp mức 0.5 mong đợi (2/5). Do đó, đưa q18 vào kiểm tra thủ công là cần thiết; mẫu kiểm tra ban đầu 5/5 của flat thành 5/6 khi bổ sung q18, và năm câu ban đầu chưa đủ đại diện để xác nhận độ tin cậy của judge hay kết luận theo loại câu.
+
 **Recall không đảm bảo câu trả lời đúng.** Wiki truy hồi đủ trang gold cho q13 (recall 1.0) nhưng được 0 điểm: câu trả lời bỏ sót chi tiết migration bắt buộc. Wiki cũng có recall đầy đủ và điểm 0 ở q14, q15 và q20, nơi nó từ chối trả lời sai. Truy hồi có thể tìm đúng nguồn mà bước sinh vẫn bỏ sót hoặc nói sai thông tin.
 
 **Điểm hòa vốn index, theo chi phí truy vấn đã cấu hình:** wiki tốn $0.2814 để index và tiết kiệm khoảng $0.000138 mỗi truy vấn so với flat ($0.002439 so với $0.002577), tức cần khoảng 2,039 câu hỏi để bù chi phí index nếu chỉ tính chi phí token sinh. Wiki đạt 72% so với 96% của flat, nên điểm hòa vốn chỉ dựa trên chi phí này bỏ qua chất lượng. Index graph tốn $0.9074; chi phí truy vấn của graph ($0.005104) vốn đã cao hơn flat, nên không có điểm hòa vốn chi phí so với flat ở mức giá này. Hybrid cũng đắt hơn mỗi truy vấn ($0.005526).
 
-**Kiểm tra judge thủ công:** so sánh điểm judge với đáp án kỳ vọng cho năm câu trả lời của flat: q01 (1), q07 (0.5), q11 (0.5), q24 (1), q25 (1). Đánh giá thủ công của tôi khớp 5/5: q07 thiếu betweenness, q11 chọn một phía mà không nêu mâu thuẫn, q24/q25 từ chối trả lời đúng. Judge dùng cùng model với bước sinh nên có thể thiên vị câu trả lời trôi chảy hoặc nghe hợp lý; kiểm tra năm câu là quá nhỏ để loại trừ thiên lệch.
+**Kiểm tra judge thủ công:** với năm câu flat ban đầu, q01 (1), q07 (0.5), q11 (0.5), q24 (1), q25 (1), đánh giá tay khớp 5/5. Sau khi thêm q18, mức kỳ vọng cho flat ở q18 là 0.5 vì thiếu ý major khoảng mỗi năm một lần; judge đã cho 1.0, nên mức khớp là 5/6. Kiểm tra cả năm hệ thống ở q18 cho thấy chỉ agentic và graph khớp mức 0.5 (2/5). Judge dùng cùng model với bước sinh và có thể bỏ qua ý bắt buộc hoặc chấp nhận câu từ chối sai; vì vậy cần chấm tay thêm các câu, nhất là multi-hop.
 
 **Paired bootstrap, 1,000 lần lấy mẫu lại trên điểm của 25 câu hỏi (khoảng phân vị 95%):** so với flat, agentic chênh 0 điểm phần trăm (CI -6 đến +6), hybrid 0 (CI 0 đến 0), wiki -24 (CI -40 đến -8) và graph -20 (CI -34 đến -8). Với cỡ mẫu này, không có bằng chứng về khác biệt accuracy giữa flat, agentic và hybrid; khoảng tin cậy của wiki và graph nằm dưới 0 trong lần chạy này.
+
+Các khoảng này dùng nhãn judge tự động ban đầu; lỗi ở q18 làm cho kết luận theo nhóm câu và so sánh accuracy chỉ mang tính tạm thời cho tới khi chấm tay lại các câu liên quan.
 
 **Hạn chế và chi phí:** 25 câu hỏi, một lần chạy benchmark và chỉ một câu conflict làm hạn chế khả năng khái quát. Chi phí dùng `PRICE_*` từ `.env` và benchmark không gồm chi phí gọi judge. Tổng chi phí index cộng sinh câu trả lời của benchmark được ghi nhận khoảng $1.6642; đây không phải toàn bộ hóa đơn của provider vì không tính các lượt gọi judge và các lần chạy tương tác trước đó.
 
 ## 8. Khuyến nghị
 
-Với corpus SDK này, tôi sẽ dùng flat RAG làm mặc định: nó ngang agentic và hybrid ở mức accuracy 96%, gold-page recall 93%, và tốn khoảng $0.0026 mỗi truy vấn mà không cần build index riêng. Hybrid đáng cân nhắc khi cần độ phủ bằng chứng rộng hơn: đạt recall 98% và accuracy 96%, nhưng tốn khoảng gấp đôi mỗi truy vấn cộng thêm index graph. Tôi sẽ không chọn riêng compiled wiki hay graph từ kết quả này: cả hai có accuracy thấp hơn flat, và graph còn có recall thấp hơn cùng chi phí truy vấn cao hơn. Tôi sẽ tiếp tục kiểm tra các câu conflict như q11 vì mọi hệ thống trừ wiki chỉ được 0.5 ở đó.
+Với corpus SDK này, tôi sẽ dùng flat RAG làm mặc định: nó ngang agentic và hybrid ở mức accuracy 96%, gold-page recall 93%, và tốn khoảng $0.0026 mỗi truy vấn mà không cần build index riêng. Hybrid đáng cân nhắc khi cần độ phủ bằng chứng rộng hơn: đạt recall 98% và accuracy 96%, nhưng tốn khoảng gấp đôi mỗi truy vấn cộng thêm index graph. Tôi sẽ không chọn riêng compiled wiki hay graph từ kết quả này: cả hai có accuracy thấp hơn flat, và graph còn có recall thấp hơn cùng chi phí truy vấn cao hơn. Tôi sẽ tiếp tục kiểm tra các câu conflict như q11 vì ở đó chỉ wiki được 1.0; flat, agentic, graph và hybrid được 0.5, còn `closed_book` được 0.0.
